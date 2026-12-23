@@ -23,11 +23,11 @@ Usage (sync)::
     # auto-commits on __exit__
 
 Critical behaviour on exception:
-    If the code inside the ``with`` block raises an exception BEFORE
-    ``with_outcome()`` is called, DAI automatically records a
-    ``conservative_fallback`` exception with ``outcome='escalated'``
-    and re-raises the original exception. This ensures that even agent
-    crashes produce an audit record.
+    If the code inside the ``with`` block raises, DAI records a
+    ``conservative_fallback`` exception with ``outcome='escalated'`` and
+    re-raises the original exception. Details not supplied before the crash
+    are recorded as ``unspecified`` / ``unavailable``, so a crash at any
+    point still produces an audit record.
 """
 
 from dai.builder import Decision, _SyncDecisionContext

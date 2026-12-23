@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from dai.client import SQLiteDAIClient
-from dai.hash_chain import GENESIS_HASH, prepare_record_for_commit, verify_chain
+from dai.hash_chain import verify_chain
 from dai.models import AgentType, ContextCompleteness, DecisionRecordCreate, ExceptionType
 from dai_server.export.article19 import generate_article19_export
 
@@ -45,7 +45,6 @@ def _make_create(
 class TestArticle19Export:
     async def test_article19_export_json(self, tmp_path):
         client = SQLiteDAIClient(str(tmp_path / "test.db"))
-        prev = GENESIS_HASH
         outcomes = ["approved", "denied", "escalated"]
         exception_count = 0
         override_count = 0
@@ -62,9 +61,8 @@ class TestArticle19Export:
                 policy_version=pv,
                 subject_ref=f"claim:{i:04d}",
             )
-            r = prepare_record_for_commit(create, prev)
+            r = create
             await client.commit(r)
-            prev = r.record_hash
             if is_exc:
                 exception_count += 1
             if is_ovr:
@@ -89,7 +87,7 @@ class TestArticle19Export:
 
     async def test_article19_text_report_format(self, tmp_path):
         client = SQLiteDAIClient(str(tmp_path / "test.db"))
-        r = prepare_record_for_commit(_make_create(), GENESIS_HASH)
+        r = _make_create()
         await client.commit(r)
 
         from dai.models import QueryFilter
@@ -113,13 +111,10 @@ class TestArticle19Export:
 
         db_path = str(tmp_path / "test.db")
         client = SQLiteDAIClient(db_path)
-        prev = GENESIS_HASH
         records_list = []
         for i in range(5):
-            r = prepare_record_for_commit(_make_create(subject_ref=f"claim:{i}"), prev)
-            await client.commit(r)
-            records_list.append(r)
-            prev = r.record_hash
+            r = _make_create(subject_ref=f"claim:{i}")
+            records_list.append(await client.commit(r))
 
         # Tamper with record 2
         target_id = records_list[1].decision_id

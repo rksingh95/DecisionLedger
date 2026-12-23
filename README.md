@@ -50,6 +50,7 @@ The **EU AI Act (Article 19)** now mandates structured logging for high-risk AI 
 Every decision produces a mathematically verifiable, tamper-evident record:
 
 ```yaml
+sequence:                 1                                       # Position in the ledger, assigned by the server
 decision_id:              "01927f3c-8a1b-7000-8000-000000000001"  # UUIDv7
 record_hash:              "3a4f8c..."                              # SHA-256 of prev_hash + record
 previous_hash:            "0000..."                               # Links to previous record
@@ -164,7 +165,7 @@ make server
 
 # Run tests
 make test
-# ✓ 103 tests passed, 94% coverage
+# Unit tests, with at least 90% coverage required
 ```
 
 ### 2. Install the SDK in your agent
@@ -254,7 +255,7 @@ async with dai.Decision.begin(
 
     result = await classify_risk(application_id="APP-001")
     d.with_outcome(outcome=result.label, confidence=result.score)
-# Auto-commits on exit. Exceptions are caught and recorded safely.
+# Auto-commits on exit. An exception is recorded as a decision, then re-raised.
 ```
 
 ### Pattern 3 — Decorator
@@ -262,6 +263,7 @@ async with dai.Decision.begin(
 
 ```python
 from dai.decorators import log_decision
+
 
 @log_decision(
     agent_id="claims-agent",
@@ -296,9 +298,10 @@ agent_executor = AgentExecutor(agent=agent, tools=tools, callbacks=[handler])
 *Emit decision spans into your existing observability stack.*
 
 ```python
-from dai.integrations.opentelemetry import enable_otel_bridge
+from dai.integrations.opentelemetry import configure_otel_bridge
 
-enable_otel_bridge()
+dai.configure(emit_opentelemetry_spans=True)
+configure_otel_bridge()
 # Decisions are now emitted as OTEL spans to your configured exporter
 ```
 
@@ -390,6 +393,16 @@ Control SDK behaviour via environment variables (`.env` files are loaded automat
 | `DAI_LOG_LEVEL` | `str` | `INFO` | Log level |
 | `DAI_EMIT_OTEL_SPANS` | `bool` | `false` | OpenTelemetry spans |
 
+### API key roles
+
+Send the key as `Authorization: Bearer <key>` or `X-API-Key: <key>`.
+
+| Role | Allows |
+|---|---|
+| `write` | Recording decisions, only as the agent the key belongs to |
+| `read` | Querying, verifying and exporting the ledger |
+| `admin` | Everything, on behalf of any agent. The `DAI_API_KEY` set on the server has this role |
+
 ### Server environment variables
 
 | Variable | Default | Description |
@@ -469,7 +482,13 @@ Each record's integrity hash is computed deterministically:
 
 > `record_hash = SHA-256(previous_hash + ":" + canonical_json(record))`
 
-If any historical record is modified, its hash changes — but the *next* record's `previous_hash` still points to the original value. This makes tampering instantly detectable. A full chain scan from `GENESIS_HASH` identifies exactly where the chain breaks.
+If any historical record is modified, its hash changes — but the *next* record's `previous_hash` still points to the original value, so verification identifies exactly where the chain breaks.
+
+The server assigns each record's `sequence`, `previous_hash` and `record_hash` while holding a lock, so any number of agents can commit at once. The `sequence` number, not the timestamp, defines the order. Verification also detects deleted records, including the most recent ones.
+
+Verifying a time range or a single agent checks every record from the first match to the last, because the chain links them all. The result reports both `total_records` (checked) and `matched_records`.
+
+**What this does not protect against:** someone with full control of the database could rewrite the entire chain and recompute every hash. Detecting that requires keeping a copy of the latest hash somewhere they cannot reach.
 
 ```bash
 dai verify --from 2026-01-01 --to 2026-12-31
@@ -500,7 +519,7 @@ graph TD
 
     subgraph Backend ["DAI Server (FastAPI + Gunicorn)"]
         Server["API Router"]
-        Server --> I["POST /ingest\n(Hash verify + chain continuity)"]
+        Server --> I["POST /ingest\n(Assigns sequence + hashes)"]
         Server --> Q["GET /decisions\n(Query + cursor pagination)"]
         Server --> V["GET /verify\n(Chain verification)"]
         Server --> Ex["POST /export/article19\n(?format=json|pdf|text)"]
@@ -584,6 +603,7 @@ dai_server/           ~80%
 | 0 | 🟢 **Done** | FastAPI server, PostgreSQL, Docker one-command setup |
 | 0 | 🟢 **Done** | LangChain + OpenTelemetry integrations |
 | 0 | 🟢 **Done** | CI/CD pipeline, pre-commit hooks, 94% coverage |
+| 0.2 | 🟢 **Done** | Server-assigned hash chain, enforced API key roles, crash records, PostgreSQL append-only trigger |
 | 1 | ⏳ Planned | Policy versioning, authority chains, override modelling |
 | 2 | ⏳ Planned | Decision memory, policy drift detection |
 | 3 | ⏳ Planned | Regulator-ready exports, integrity proofs, retention controls |

@@ -12,7 +12,6 @@ import os
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
-from datetime import UTC
 from typing import Any
 
 # load_dotenv() MUST be called before any module that reads os.environ at import
@@ -26,14 +25,16 @@ from fastapi import Query as FQuery  # noqa: E402
 from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 from fastapi.responses import JSONResponse, PlainTextResponse  # noqa: E402
 from prometheus_fastapi_instrumentator import Instrumentator  # noqa: E402
+from sqlalchemy import select  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
-from dai.hash_chain import verify_chain  # noqa: E402
-from dai.models import Article19ExportRequest, DecisionRecord  # noqa: E402
+from dai.models import Article19ExportRequest  # noqa: E402
+from dai_server.auth import RequireRead, authenticate  # noqa: E402
 from dai_server.db.models import DecisionORM  # noqa: E402
 from dai_server.db.session import close_engine, create_tables, get_db  # noqa: E402
 from dai_server.export.article19 import generate_article19_export  # noqa: E402
 from dai_server.export.article19_pdf import generate_article19_pdf  # noqa: E402
+from dai_server.ledger import load_record, verify_matching  # noqa: E402
 from dai_server.routes import ingest, query, verify  # noqa: E402
 
 
@@ -104,46 +105,16 @@ async def api_key_middleware(request: Request, call_next: Any) -> Response:
     if request.url.path in _UNPROTECTED_PATHS:
         return await call_next(request)
 
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
+    caller = await authenticate(request)
+    if caller is None:
         return JSONResponse(
             status_code=401,
-            content={"detail": "Invalid or missing API key. Use: Authorization: Bearer <key>"},
+            content={
+                "detail": "Invalid or missing API key. "
+                "Send 'Authorization: Bearer <key>' or 'X-API-Key: <key>'."
+            },
         )
-
-    token = auth_header[7:]
-
-    # Fallback to the environment bootstrap key
-    env_key = os.environ.get("DAI_API_KEY")
-    if env_key and token == env_key:
-        request.state.agent_id = "bootstrap_admin"
-        request.state.roles = "admin,read,write"
-        return await call_next(request)
-
-    # Database API Key lookup
-    import hashlib
-
-    from sqlalchemy import select
-
-    from dai_server.db.models import ApiKeyORM
-    from dai_server.db.session import get_session_factory
-
-    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-    factory = get_session_factory()
-    async with factory() as session:
-        result = await session.execute(select(ApiKeyORM).where(ApiKeyORM.key_hash == token_hash))
-        api_key = result.scalar_one_or_none()
-
-    if not api_key:
-        return JSONResponse(
-            status_code=401,
-            content={"detail": "Invalid API key."},
-        )
-
-    request.state.agent_id = api_key.agent_id
-    request.state.roles = api_key.roles
-
+    request.state.caller = caller
     return await call_next(request)
 
 
@@ -166,6 +137,7 @@ async def health() -> dict:
 @app.post(
     "/export/article19",
     tags=["Export"],
+    dependencies=[RequireRead],
     responses={
         200: {
             "description": "Compliance export (format via ?format= query param)",
@@ -193,36 +165,18 @@ async def export_article19(
     - `pdf`   — Professional branded PDF report (A4)
     - `text`  — Human-readable plain text
     """
-    from sqlalchemy import select
-
-    stmt = (
-        select(DecisionORM)
-        .where(
-            DecisionORM.decision_timestamp >= request.from_timestamp,
-            DecisionORM.decision_timestamp <= request.to_timestamp,
-        )
-        .order_by(DecisionORM.decision_timestamp)
-    )
+    conditions = [
+        DecisionORM.decision_timestamp >= request.from_timestamp,
+        DecisionORM.decision_timestamp <= request.to_timestamp,
+    ]
     if request.agent_ids:
-        stmt = stmt.where(DecisionORM.agent_id.in_(request.agent_ids))
+        conditions.append(DecisionORM.agent_id.in_(request.agent_ids))
     if request.decision_types:
-        stmt = stmt.where(DecisionORM.decision_type.in_(request.decision_types))
+        conditions.append(DecisionORM.decision_type.in_(request.decision_types))
 
-    result = await db.execute(stmt)
-    rows = result.scalars().all()
-    records = [DecisionRecord(**json.loads(r.full_record_json)) for r in rows]
-
-    if request.include_chain_proof:
-        chain_result = verify_chain(records)
-    else:
-        from dai.models import ChainVerifyResult
-
-        chain_result = ChainVerifyResult(
-            valid=True,
-            total_records=len(records),
-            verified_at=__import__("datetime").datetime.now(UTC),
-            message="Chain proof not requested.",
-        )
+    chain_result = await verify_matching(db, conditions) if request.include_chain_proof else None
+    rows = await db.scalars(select(DecisionORM).where(*conditions).order_by(DecisionORM.sequence))
+    records = [load_record(r) for r in rows]
 
     export = generate_article19_export(
         records, request.from_timestamp, request.to_timestamp, chain_result

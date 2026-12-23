@@ -25,7 +25,6 @@ def _make_mock_result(decision_id: str = "test-id") -> CommitResult:
 def mock_client(mocker):
     """Mock the DAI client used inside Decision.commit()."""
     mock = AsyncMock()
-    mock.get_latest_hash = AsyncMock(return_value="0" * 64)
     mock.commit = AsyncMock(return_value=_make_mock_result())
     mocker.patch("dai.builder.get_client", return_value=mock)
     return mock
@@ -137,7 +136,6 @@ class TestDecisionBuilder:
         mock_client.commit.return_value = CommitResult(
             success=True, decision_id="async-123", record_hash="a" * 64, latency_ms=1.5
         )
-        mock_client.get_latest_hash.return_value = "0" * 64
 
         d = (
             Decision.begin("test-agent", "async-test", "ref")
@@ -159,7 +157,6 @@ class TestDecisionBuilder:
         mock_client.commit.return_value = CommitResult(
             success=True, decision_id="async-ctx-123", record_hash="a" * 64, latency_ms=1.5
         )
-        mock_client.get_latest_hash.return_value = "0" * 64
 
         async with Decision.begin("test-agent", "audit", "ref") as d:
             d.with_policy("p1", "1.0.0")
@@ -189,7 +186,6 @@ class TestDecisionBuilder:
         mock_client.commit.return_value = CommitResult(
             success=True, decision_id="ctx-123", record_hash="a" * 64, latency_ms=1.5
         )
-        mock_client.get_latest_hash.return_value = "0" * 64
 
         with pytest.raises(ValueError), Decision.begin_sync("test-agent", "audit", "ref") as d:
             d.with_policy("p", "1.0.0")
@@ -246,7 +242,7 @@ class TestDecisionBuilder:
         from dai.config import configure, reset_config
 
         configure(on_error="log_and_continue")
-        mock_client.get_latest_hash.side_effect = RuntimeError("unexpected")
+        mock_client.commit.side_effect = RuntimeError("unexpected")
 
         d = _full_decision()
         res = await d.commit()
@@ -260,7 +256,7 @@ class TestDecisionBuilder:
         from dai.config import configure, reset_config
 
         configure(on_error="raise_exception")
-        mock_client.get_latest_hash.side_effect = RuntimeError("fatal")
+        mock_client.commit.side_effect = RuntimeError("fatal")
 
         d = _full_decision()
         with pytest.raises(RuntimeError, match="fatal"):
@@ -280,7 +276,6 @@ class TestDecisionBuilder:
             record_hash="a" * 64,
             latency_ms=1.0,
         )
-        mock_client.get_latest_hash.return_value = "0" * 64
 
         d = _full_decision()
         # Inside an async test we ARE in a running loop → thread-pool branch

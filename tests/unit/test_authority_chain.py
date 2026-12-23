@@ -63,7 +63,7 @@ def test_mutation_after_commit_rejected():
         policy_version="1.0.0",
         policy_snapshot_at="2023-01-01T00:00:00Z",
     )
-    record = prepare_record_for_commit(req, GENESIS_HASH)
+    record = prepare_record_for_commit(req, GENESIS_HASH, sequence=1)
     from pydantic_core import ValidationError
 
     with pytest.raises(ValidationError):

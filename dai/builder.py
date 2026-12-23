@@ -29,17 +29,17 @@ Example::
 """
 
 import asyncio
-import contextlib
 import logging
 from datetime import UTC, datetime
 from typing import Any, Literal, Self
 
-from dai.authority.failure_modes import FailureMode
+import uuid6
+
+from dai.authority.failure_modes import FailureMode, FailureSeverity
 from dai.authority.models import DelegationNode
 from dai.client import CommitResult, get_client
 from dai.config import get_config
 from dai.exceptions import AlreadyCommittedError, BuilderValidationError
-from dai.hash_chain import prepare_record_for_commit
 from dai.models import (
     AgentType,
     ContextCompleteness,
@@ -66,6 +66,8 @@ class Decision:
     """
 
     def __init__(self) -> None:
+        # Fixed for the builder's lifetime, so a retried commit is never recorded twice.
+        self._decision_id: str = str(uuid6.uuid7())
         self._agent_id: str = ""
         self._agent_type: AgentType = AgentType.autonomous
         self._model_version: str = "unknown"
@@ -318,6 +320,7 @@ class Decision:
     def _build_create_request(self) -> DecisionRecordCreate:
         """Build a DecisionRecordCreate from the current builder state."""
         return DecisionRecordCreate(
+            decision_id=self._decision_id,
             agent_id=self._agent_id,
             agent_type=self._agent_type,
             model_version=self._model_version,
@@ -362,11 +365,9 @@ class Decision:
         client = get_client(config)
 
         try:
-            latest_hash = await client.get_latest_hash()
-            create_request = self._build_create_request()
-            record = prepare_record_for_commit(create_request, latest_hash)
-            result = await client.commit(record)
-            self._committed = True
+            result = await client.commit(self._build_create_request())
+            # A failed commit leaves the builder open so the caller can retry it.
+            self._committed = result.success
             return result
         except (AlreadyCommittedError, BuilderValidationError):
             raise
@@ -415,24 +416,50 @@ class Decision:
         if self._committed:
             return False  # Already committed — do nothing
 
-        if exc_type is not None and self._outcome is None:
-            # Exception occurred before with_outcome() was called.
-            # Record a conservative fallback so the crash is still audited.
-            self.with_exception(
-                exception_type=ExceptionType.conservative_fallback,
-                reason_code="unhandled_exception",
-            )
-            self.with_outcome(outcome="escalated", confidence=0.0)
-            import contextlib
-
-            with contextlib.suppress(Exception):
+        if exc_type is not None:
+            try:
+                self._prepare_crash_record(exc_type)
                 await self.commit()
+            except Exception as commit_err:
+                logger.error("Could not record crashed decision: %s", commit_err)
             return False  # Re-raise original exception
 
-        if exc_type is None:
-            # Normal exit — commit if not already done
-            await self.commit()
+        await self.commit()
         return False
+
+    def _prepare_crash_record(self, exc_type: type) -> None:
+        """
+        Turn this decision into a record of the crash that interrupted it.
+
+        Anything the agent had not supplied yet is filled with an explicit
+        placeholder: an incomplete record is better than none. Only the exception's
+        type is kept, because its message may hold personal data and the ledger
+        cannot be edited afterwards.
+        """
+        if self._outcome is not None:
+            self.with_metadata("outcome_before_failure", self._outcome)
+        self.with_outcome(outcome="escalated", confidence=0.0)
+        if not self._exception_applied:
+            self.with_exception(ExceptionType.conservative_fallback, "unhandled_exception")
+        if self._failure_mode is None:
+            self.with_failure_mode(
+                FailureMode(
+                    code="UNHANDLED_EXCEPTION",
+                    severity=FailureSeverity.error,
+                    description=f"Decision interrupted by {exc_type.__name__}",
+                )
+            )
+
+        incomplete = not self._evidence_refs or not self._data_sources_accessed
+        self._evidence_refs = self._evidence_refs or ["unavailable"]
+        self._data_sources_accessed = self._data_sources_accessed or ["unavailable"]
+        if incomplete:
+            self._context_completeness = ContextCompleteness.degraded
+        self._policy_id = self._policy_id or "unspecified"
+        self._policy_version = self._policy_version or "0.0.0"
+        self._authorized_scope = self._authorized_scope or "unspecified"
+        if not self._delegation_source and not self._delegation_chain:
+            self._delegation_source = "unspecified"
 
     @classmethod
     def begin_sync(
@@ -475,16 +502,13 @@ class _SyncDecisionContext:
         if d._committed:
             return False
 
-        if exc_type is not None and d._outcome is None:
-            d.with_exception(
-                exception_type=ExceptionType.conservative_fallback,
-                reason_code="unhandled_exception",
-            )
-            d.with_outcome(outcome="escalated", confidence=0.0)
-            with contextlib.suppress(Exception):
+        if exc_type is not None:
+            try:
+                d._prepare_crash_record(exc_type)
                 d.commit_sync()
-            return False
+            except Exception as commit_err:
+                logger.error("Could not record crashed decision: %s", commit_err)
+            return False  # Re-raise original exception
 
-        if exc_type is None:
-            d.commit_sync()
+        d.commit_sync()
         return False

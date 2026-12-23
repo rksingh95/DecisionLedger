@@ -23,6 +23,7 @@ def _make_record(**kwargs) -> DecisionRecord:
     now = datetime.now(UTC)
     defaults = dict(
         decision_id="01234567-89ab-7000-8000-000000000001",
+        sequence=1,
         record_hash="a" * 64,
         previous_hash=GENESIS_HASH,
         ledger_version=LEDGER_VERSION,

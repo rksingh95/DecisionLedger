@@ -12,7 +12,6 @@ from dai.decorators import log_decision
 @pytest.fixture
 def mock_client(mocker):
     mock = AsyncMock()
-    mock.get_latest_hash = AsyncMock(return_value="0" * 64)
     mock.commit = AsyncMock()
     mock.commit.return_value = type("CR", (), {"success": True, "decision_id": "test"})()
     mocker.patch("dai.builder.get_client", return_value=mock)
