@@ -23,7 +23,7 @@ to the previous record via SHA-256 hash chaining.
 
 import json
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Self
 
@@ -36,7 +36,7 @@ from dai.authority.models import DelegationNode
 
 GENESIS_HASH: str = "0" * 64
 LEDGER_VERSION: str = "0.1.0"
-SCHEMA_VERSION: str = "0.1.1"  # Bumped for P0.1 primitive hardening
+SCHEMA_VERSION: str = "0.2.0"  # P0.2: sequence is part of the hashed record
 
 # PEP 695 type aliases (Python 3.12+)
 type SemVerStr = str
@@ -107,10 +107,54 @@ class LedgerVersion(StrEnum):
     v0_1_0 = "0.1.0"
 
 
+# ─── Shared Validation ────────────────────────────────────────────────────────
+
+
+def _to_utc(v: datetime, field_name: str | None) -> datetime:
+    """Reject naive datetimes and convert the rest to UTC, the only zone we hash."""
+    if v.tzinfo is None:
+        raise ValueError(f"{field_name} must be timezone-aware (UTC)")
+    return v.astimezone(UTC)
+
+
+class _DecisionRules(BaseModel):
+    """Validation shared by stored records and create requests."""
+
+    @field_validator("policy_version", check_fields=False)
+    @classmethod
+    def validate_policy_version(cls, v: str) -> str:
+        if not SEMVER_RE.match(v):
+            raise ValueError(f"policy_version must match semver pattern X.Y.Z, got: {v!r}")
+        return v
+
+    @field_validator("decision_timestamp", "policy_snapshot_at", check_fields=False)
+    @classmethod
+    def validate_utc_aware(cls, v: datetime | None, info: Any) -> datetime | None:
+        return None if v is None else _to_utc(v, info.field_name)
+
+    @field_validator("evidence_refs", "data_sources_accessed", check_fields=False)
+    @classmethod
+    def validate_not_empty(cls, v: list[str], info: Any) -> list[str]:
+        if len(v) < 1:
+            raise ValueError(f"{info.field_name} must contain at least 1 item")
+        return v
+
+    @model_validator(mode="after")
+    def validate_consistency(self) -> Self:
+        if getattr(self, "override_applied", False) and getattr(self, "override_by", None) is None:
+            raise ValueError("override_by must be set when override_applied=True")
+        if (
+            getattr(self, "exception_applied", False)
+            and getattr(self, "exception_type", None) is None
+        ):
+            raise ValueError("exception_type must be set when exception_applied=True")
+        return self
+
+
 # ─── Core Decision Record ─────────────────────────────────────────────────────
 
 
-class DecisionRecord(BaseModel):
+class DecisionRecord(_DecisionRules):
     """
     A single immutable decision record in the DAI ledger.
 
@@ -138,6 +182,14 @@ class DecisionRecord(BaseModel):
         )
     )
 
+    sequence: int = Field(
+        ge=1,
+        description=(
+            "Position in the ledger, starting at 1 with no gaps. Assigned by the ledger "
+            "at commit. This, not any timestamp, defines the order of the hash chain."
+        ),
+    )
+
     record_hash: HexHashStr = Field(
         description=(
             "SHA-256 hash of (previous_hash + ':' + canonical_json(this record)). "
@@ -160,7 +212,7 @@ class DecisionRecord(BaseModel):
     schema_version: str = Field(
         default=SCHEMA_VERSION,
         description=(
-            "Schema version for this record's data model. '0.1.1' from P0.1 hardening. "
+            "Schema version for this record's data model. "
             "Used during historical replay to select the correct deserialiser."
         ),
     )
@@ -170,7 +222,7 @@ class DecisionRecord(BaseModel):
     decision_timestamp: datetime = Field(
         description=(
             "UTC datetime (microsecond precision) when the agent made this decision. "
-            "Must be timezone-aware. Set by the SDK at commit time."
+            "Must be timezone-aware. Set by the SDK when the decision begins."
         )
     )
 
@@ -377,13 +429,6 @@ class DecisionRecord(BaseModel):
             )
         return v
 
-    @field_validator("policy_version", "ledger_version")
-    @classmethod
-    def validate_semver(cls, v: str, info: Any) -> str:
-        if not SEMVER_RE.match(v):
-            raise ValueError(f"{info.field_name} must match semver pattern X.Y.Z, got: {v!r}")
-        return v
-
     @field_validator("ledger_version")
     @classmethod
     def validate_ledger_version(cls, v: str) -> str:
@@ -391,48 +436,10 @@ class DecisionRecord(BaseModel):
             raise ValueError(f"ledger_version must be '{LEDGER_VERSION}', got: {v!r}")
         return v
 
-    @field_validator("decision_timestamp", "policy_snapshot_at", "commit_timestamp")
+    @field_validator("commit_timestamp")
     @classmethod
-    def validate_utc_aware(cls, v: datetime, info: Any) -> datetime:
-        if v.tzinfo is None:
-            raise ValueError(f"{info.field_name} must be timezone-aware (UTC)")
-        return v
-
-    @field_validator("evidence_refs")
-    @classmethod
-    def validate_evidence_refs(cls, v: list[str]) -> list[str]:
-        if len(v) < 1:
-            raise ValueError("evidence_refs must contain at least 1 item")
-        return v
-
-    @field_validator("data_sources_accessed")
-    @classmethod
-    def validate_data_sources(cls, v: list[str]) -> list[str]:
-        if len(v) < 1:
-            raise ValueError("data_sources_accessed must contain at least 1 item")
-        return v
-
-    @field_validator("metadata")
-    @classmethod
-    def validate_metadata_string_values(cls, v: dict[str, str]) -> dict[str, str]:
-        for key, value in v.items():
-            if not isinstance(value, str):
-                raise ValueError(
-                    f"metadata values must all be strings; got {type(value).__name__} for key {key!r}"
-                )
-        return v
-
-    @model_validator(mode="after")
-    def validate_override_consistency(self) -> Self:
-        if self.override_applied and self.override_by is None:
-            raise ValueError("override_by must be set when override_applied=True")
-        return self
-
-    @model_validator(mode="after")
-    def validate_exception_consistency(self) -> Self:
-        if self.exception_applied and self.exception_type is None:
-            raise ValueError("exception_type must be set when exception_applied=True")
-        return self
+    def validate_commit_timestamp(cls, v: datetime, info: Any) -> datetime:
+        return _to_utc(v, info.field_name)
 
     # ── Methods ───────────────────────────────────────────────────────────────
 
@@ -452,6 +459,14 @@ class DecisionRecord(BaseModel):
         data = self.model_dump(exclude={"record_hash"}, mode="json")
         return json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
 
+    def matches_request(self, create: "DecisionRecordCreate") -> bool:
+        """True if this record is what committing ``create`` would have stored."""
+        return all(
+            getattr(self, name) == getattr(create, name)
+            for name in DecisionRecordCreate.model_fields
+            if name not in ("decision_id", "decision_timestamp")
+        ) and create.decision_timestamp in (None, self.decision_timestamp)
+
     def to_audit_dict(self) -> dict[str, Any]:
         """
         Return a human-readable dict suitable for export, logging, and reports.
@@ -465,40 +480,43 @@ class DecisionRecord(BaseModel):
 # ─── Create Request (caller-facing) ───────────────────────────────────────────
 
 
-class DecisionRecordCreate(BaseModel):
+class DecisionRecordCreate(_DecisionRules):
     """
     Input model for creating a new decision record.
 
-    This is what callers provide. The SDK fills in:
-    - decision_id (UUIDv7)
-    - record_hash (computed by hash chain engine)
-    - previous_hash (fetched from ledger)
-    - commit_timestamp (set server-side)
-    - ledger_version (set by SDK constant)
+    This is what callers provide. The ledger, not the caller, assigns
+    sequence, previous_hash, record_hash, commit_timestamp and the versions.
+    Unknown fields are rejected so that nothing is silently left unrecorded.
     """
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    decision_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=36,
+        description="Idempotency key: retrying with the same ID never records twice.",
+    )
 
     # Required fields
-    agent_id: str
+    agent_id: str = Field(max_length=255)
     agent_type: AgentType = AgentType.autonomous
-    model_version: str = "unknown"
-    deployment_id: str | None = None
+    model_version: str = Field(default="unknown", max_length=255)
+    deployment_id: str | None = Field(default=None, max_length=255)
     authorized_scope: str
     delegation_source: str | None = None
     delegation_chain: list[DelegationNode] = Field(default_factory=list)
-    schema_version: str = SCHEMA_VERSION
     human_oversight_required: bool = False
     override_applied: bool = False
     override_by: str | None = None
     override_justification: ExceptionType | None = None
-    decision_type: str
-    subject_ref: str
-    policy_id: str
-    policy_version: str
+    decision_type: str = Field(max_length=255)
+    subject_ref: str = Field(max_length=255)
+    policy_id: str = Field(max_length=255)
+    policy_version: str = Field(max_length=50)
     policy_snapshot_at: datetime
     clauses_applied: list[str] = Field(default_factory=list)
-    outcome: str
+    outcome: str = Field(max_length=100)
     confidence: float = Field(ge=0.0, le=1.0)
     alternatives_considered: int | None = None
     evidence_refs: list[str]
@@ -512,25 +530,6 @@ class DecisionRecordCreate(BaseModel):
 
     # Optional: caller may provide decision_timestamp; SDK sets it if not given
     decision_timestamp: datetime | None = None
-
-    @field_validator("policy_version")
-    @classmethod
-    def validate_semver(cls, v: str) -> str:
-        if not SEMVER_RE.match(v):
-            raise ValueError(f"policy_version must match semver X.Y.Z, got: {v!r}")
-        return v
-
-    @model_validator(mode="after")
-    def validate_override_consistency(self) -> Self:
-        if self.override_applied and self.override_by is None:
-            raise ValueError("override_by must be set when override_applied=True")
-        return self
-
-    @model_validator(mode="after")
-    def validate_exception_consistency(self) -> Self:
-        if self.exception_applied and self.exception_type is None:
-            raise ValueError("exception_type must be set when exception_applied=True")
-        return self
 
 
 # ─── Chain Verification Result ────────────────────────────────────────────────
@@ -547,6 +546,13 @@ class ChainVerifyResult(BaseModel):
 
     valid: bool = Field(description="True if the entire chain is intact and untampered.")
     total_records: int = Field(description="Number of records verified.")
+    matched_records: int | None = Field(
+        default=None,
+        description=(
+            "Records matching the request's filters. Can be lower than total_records: the "
+            "chain links every record, so the ones in between are verified too."
+        ),
+    )
 
     # Legacy field — kept for backward compatibility with P0 callers
     broken_at: str | None = Field(

@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from dai.client import SQLiteDAIClient
-from dai.hash_chain import GENESIS_HASH, prepare_record_for_commit
 from dai.models import AgentType, ContextCompleteness, DecisionRecordCreate
 
 
@@ -34,14 +33,11 @@ def _make_create(subject_ref: str = "claim:001", **kwargs) -> DecisionRecordCrea
 
 async def _build_chain(client: SQLiteDAIClient, n: int) -> list:
     records = []
-    prev_hash = GENESIS_HASH
     for i in range(n):
         create = _make_create(subject_ref=f"claim:{i:04d}")
-        record = prepare_record_for_commit(create, prev_hash)
-        result = await client.commit(record)
+        result = await client.commit(create)
         assert result.success
-        records.append(record)
-        prev_hash = record.record_hash
+        records.append(result)
     return records
 
 
@@ -49,8 +45,7 @@ class TestChainVerification:
     async def test_genesis_chain_valid(self, tmp_path):
         client = SQLiteDAIClient(str(tmp_path / "test.db"))
         create = _make_create()
-        record = prepare_record_for_commit(create, GENESIS_HASH)
-        await client.commit(record)
+        await client.commit(create)
 
         from dai.models import QueryFilter
 

@@ -122,7 +122,7 @@ test: ## Run all tests with coverage report (>90% required on SDK)
 test-unit: ## Run unit tests only (fast, no DB required)
 	$(PYTHON) -m pytest tests/unit/ -v
 
-test-integration: ## Run integration tests (requires a running server / DB)
+test-integration: ## Run integration tests (SQLite; set DAI_TEST_DATABASE_URL for PostgreSQL)
 	$(PYTHON) -m pytest tests/integration/ -v
 
 test-cov: ## Generate HTML coverage report (opens at htmlcov/index.html)

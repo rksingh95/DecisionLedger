@@ -100,13 +100,13 @@ def verify(
         table.add_column("Field", style="bold")
         table.add_column("Value")
         table.add_row("Period", f"{from_} → {to}")
-        table.add_row("Total records", str(result.get("total_records", 0)))
+        table.add_row("Records verified", str(result.get("total_records", 0)))
 
         if result.get("valid"):
             table.add_row("Status", "[bold green]✓ VERIFIED[/bold green]")
         else:
-            broken = result.get("broken_at", "unknown")
-            table.add_row("Status", f"[bold red]✗ BROKEN at {broken}[/bold red]")
+            table.add_row("Status", "[bold red]✗ BROKEN[/bold red]")
+            table.add_row("Reason", result.get("message", "unknown"))
 
         table.add_row("Time", f"{elapsed:.0f}ms")
         console.print(table)
@@ -233,7 +233,7 @@ def export(
     from_: str = typer.Option(..., "--from"),
     to: str = typer.Option(..., "--to"),
     output: str | None = typer.Option(None, "--output", help="Output file path"),
-    format_: str = typer.Option("json", "--format", help="json | text"),
+    format_: str = typer.Option("json", "--format", help="json | pdf | text"),
     agent: str | None = typer.Option(None, "--agent"),
     type_: str | None = typer.Option(None, "--type"),
     endpoint: str | None = typer.Option(None, "--endpoint"),
@@ -243,7 +243,7 @@ def export(
     from_ts = _parse_dt(from_)
     to_ts = _parse_dt(to)
 
-    async def _run() -> str:
+    async def _run() -> bytes:
         body: dict = {
             "from_timestamp": from_ts.isoformat(),
             "to_timestamp": to_ts.isoformat(),
@@ -261,17 +261,18 @@ def export(
                 headers={"Content-Type": "application/json"},
             )
             resp.raise_for_status()
-            return resp.text
+            return resp.content
 
     try:
         content = asyncio.run(_run())
         if output:
-            with open(output, "w") as f:
+            with open(output, "wb") as f:
                 f.write(content)
             console.print(f"[green]Export written to {output}[/green]")
         else:
-            sys.stdout.write(content)
-            sys.stdout.write("\n")
+            sys.stdout.buffer.write(content)
+            if format_ != "pdf":
+                sys.stdout.buffer.write(b"\n")
     except httpx.HTTPError as e:
         err_console.print(f"[red]Server error: {e}[/red]")
         raise typer.Exit(1) from e

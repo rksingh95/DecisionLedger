@@ -6,11 +6,13 @@ Three transport backends behind a unified async interface.
 
     from dai.client import get_client
     client = get_client()
-    result = await client.commit(record)
+    result = await client.commit(create_request)
+
+The ledger behind the client assigns sequence, previous_hash and record_hash.
+Clients never compute them: only the ledger knows what the latest record is.
 """
 
 import asyncio
-import json
 import logging
 import time
 from abc import ABC, abstractmethod
@@ -22,7 +24,15 @@ import httpx
 
 from dai.config import BackendType, ErrorPolicy, get_config
 from dai.exceptions import ClientError
-from dai.models import GENESIS_HASH, ChainVerifyResult, DecisionRecord, QueryFilter
+from dai.hash_chain import prepare_record_for_commit
+from dai.hash_chain import verify_chain as verify_records
+from dai.models import (
+    GENESIS_HASH,
+    ChainVerifyResult,
+    DecisionRecord,
+    DecisionRecordCreate,
+    QueryFilter,
+)
 
 logger = logging.getLogger("dai.client")
 
@@ -40,13 +50,11 @@ class CommitResult:
 
 class BaseDAIClient(ABC):
     @abstractmethod
-    async def commit(self, record: DecisionRecord) -> CommitResult: ...
+    async def commit(self, create: DecisionRecordCreate) -> CommitResult: ...
     @abstractmethod
     async def query(self, filters: QueryFilter) -> list[DecisionRecord]: ...
     @abstractmethod
     async def verify_chain(self, from_ts: datetime, to_ts: datetime) -> ChainVerifyResult: ...
-    @abstractmethod
-    async def get_latest_hash(self) -> str: ...
 
 
 class HTTPDAIClient(BaseDAIClient):
@@ -83,29 +91,38 @@ class HTTPDAIClient(BaseDAIClient):
                     return resp
                 except Exception as exc:
                     last_err = exc
+                    if isinstance(exc, httpx.HTTPStatusError):
+                        status = exc.response.status_code
+                        if 400 <= status < 500 and status not in (408, 429):
+                            # The server rejected the request; repeating it cannot help.
+                            raise ClientError(
+                                f"{method} {url} rejected with HTTP {status}: "
+                                f"{str(exc.response.text)[:500]}",
+                                status_code=status,
+                            ) from exc
                     if attempt < self._config.max_retries - 1:
                         await asyncio.sleep(self._config.retry_backoff_seconds * (2**attempt))
         raise ClientError(
             f"Request to {url} failed after {self._config.max_retries} attempts: {last_err}"
         )
 
-    async def commit(self, record: DecisionRecord) -> CommitResult:
+    async def commit(self, create: DecisionRecordCreate) -> CommitResult:
         t0 = time.monotonic()
         url = f"{self._config.endpoint}/ingest"
         try:
-            resp = await self._request("POST", url, content=record.model_dump_json())
+            resp = await self._request("POST", url, content=create.model_dump_json())
             data = resp.json()
             if self._config.emit_opentelemetry_spans:
                 try:
                     from dai.integrations.opentelemetry import emit_decision_span
 
-                    emit_decision_span(record)
+                    emit_decision_span(DecisionRecord(**data["record"]))
                 except Exception:
                     pass
             return CommitResult(
                 success=True,
-                decision_id=data.get("decision_id", record.decision_id),
-                record_hash=data.get("record_hash", record.record_hash),
+                decision_id=data.get("decision_id"),
+                record_hash=data.get("record_hash"),
                 latency_ms=(time.monotonic() - t0) * 1000,
             )
         except Exception as exc:
@@ -159,73 +176,41 @@ class HTTPDAIClient(BaseDAIClient):
                 valid=False, total_records=0, verified_at=datetime.now(UTC), message=str(exc)
             )
 
-    async def get_latest_hash(self) -> str:
-        url = f"{self._config.endpoint}/decisions/latest-hash"
-        try:
-            resp = await self._request("GET", url)
-            return str(resp.json().get("hash", GENESIS_HASH))
-        except Exception as exc:
-            logger.error("DAI get_latest_hash failed: %s", exc)
-            if self._config.on_error == ErrorPolicy.raise_exception:
-                raise
-            return GENESIS_HASH
-
 
 class SQLiteDAIClient(BaseDAIClient):
     """Stores records in a local SQLite database. Good for dev/testing."""
 
     _CREATE_TABLE = """
         CREATE TABLE IF NOT EXISTS decisions (
-            decision_id TEXT PRIMARY KEY,
+            sequence INTEGER PRIMARY KEY,
+            decision_id TEXT NOT NULL UNIQUE,
             record_hash TEXT NOT NULL UNIQUE,
-            previous_hash TEXT NOT NULL,
             decision_timestamp TEXT NOT NULL,
             decision_type TEXT NOT NULL,
             agent_id TEXT NOT NULL,
-            full_record TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            full_record TEXT NOT NULL
         )
     """
 
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
-        self._lock = asyncio.Lock()
-        self._initialised = False
 
-    async def _ensure_table(self) -> None:
-        if self._initialised:
-            return
-        async with self._lock:
-            if self._initialised:
-                return
-            import aiosqlite
+    def _connect(self) -> Any:
+        import aiosqlite
 
-            async with aiosqlite.connect(self._db_path) as db:
-                await db.execute(self._CREATE_TABLE)
-                await db.commit()
-            self._initialised = True
+        # isolation_level=None: we issue BEGIN/COMMIT ourselves.
+        return aiosqlite.connect(self._db_path, timeout=30, isolation_level=None)
 
-    async def commit(self, record: DecisionRecord) -> CommitResult:
-        await self._ensure_table()
+    async def commit(self, create: DecisionRecordCreate) -> CommitResult:
         t0 = time.monotonic()
         try:
-            import aiosqlite
-
-            async with aiosqlite.connect(self._db_path) as db:
-                await db.execute(
-                    "INSERT OR IGNORE INTO decisions (decision_id, record_hash, previous_hash, decision_timestamp, decision_type, agent_id, full_record, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        record.decision_id,
-                        record.record_hash,
-                        record.previous_hash,
-                        record.decision_timestamp.isoformat(),
-                        record.decision_type,
-                        record.agent_id,
-                        record.model_dump_json(),
-                        datetime.now(UTC).isoformat(),
-                    ),
-                )
-                await db.commit()
+            async with self._connect() as db:
+                await db.execute(self._CREATE_TABLE)
+                # Take the write lock before reading the latest record, so that no
+                # other writer can chain onto the same one.
+                await db.execute("BEGIN IMMEDIATE")
+                record = await self._append(db, create)
+                await db.execute("COMMIT")
             return CommitResult(
                 success=True,
                 decision_id=record.decision_id,
@@ -235,98 +220,118 @@ class SQLiteDAIClient(BaseDAIClient):
         except Exception as exc:
             latency_ms = (time.monotonic() - t0) * 1000
             logger.error("SQLite commit failed: %s", exc)
-            cfg = get_config()
-            if cfg.on_error == ErrorPolicy.raise_exception:
+            if get_config().on_error == ErrorPolicy.raise_exception:
                 raise
             return CommitResult(success=False, error=str(exc), latency_ms=latency_ms)
 
+    @staticmethod
+    async def _append(db: Any, create: DecisionRecordCreate) -> DecisionRecord:
+        if create.decision_id:
+            async with db.execute(
+                "SELECT full_record FROM decisions WHERE decision_id = ?", (create.decision_id,)
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row:
+                existing = DecisionRecord.model_validate_json(row[0])
+                if not existing.matches_request(create):
+                    raise ClientError(
+                        f"Decision {create.decision_id!r} already exists with different content"
+                    )
+                return existing
+
+        async with db.execute(
+            "SELECT sequence, record_hash FROM decisions ORDER BY sequence DESC LIMIT 1"
+        ) as cursor:
+            latest = await cursor.fetchone()
+        sequence, previous_hash = latest or (0, GENESIS_HASH)
+        record = prepare_record_for_commit(create, previous_hash, sequence=sequence + 1)
+        await db.execute(
+            "INSERT INTO decisions (sequence, decision_id, record_hash, decision_timestamp, "
+            "decision_type, agent_id, full_record) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                record.sequence,
+                record.decision_id,
+                record.record_hash,
+                record.decision_timestamp.isoformat(timespec="microseconds"),
+                record.decision_type,
+                record.agent_id,
+                record.model_dump_json(),
+            ),
+        )
+        return record
+
     async def query(self, filters: QueryFilter) -> list[DecisionRecord]:
-        await self._ensure_table()
         clauses: list[str] = []
         params: list[Any] = []
-        if filters.decision_id:
-            clauses.append("decision_id = ?")
-            params.append(filters.decision_id)
-        if filters.agent_id:
-            clauses.append("agent_id = ?")
-            params.append(filters.agent_id)
-        if filters.decision_type:
-            clauses.append("decision_type = ?")
-            params.append(filters.decision_type)
-        if filters.from_timestamp:
-            clauses.append("decision_timestamp >= ?")
-            params.append(filters.from_timestamp.isoformat())
-        if filters.to_timestamp:
-            clauses.append("decision_timestamp <= ?")
-            params.append(filters.to_timestamp.isoformat())
-        if filters.cursor:
-            clauses.append("decision_id > ?")
-            params.append(filters.cursor)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT full_record FROM decisions {where} ORDER BY decision_timestamp, decision_id LIMIT ?"
+
+        def where(clause: str, value: Any) -> None:
+            if value is not None:
+                clauses.append(clause)
+                params.append(value)
+
+        where("decision_id = ?", filters.decision_id)
+        where("agent_id = ?", filters.agent_id)
+        where("decision_type = ?", filters.decision_type)
+        where("decision_timestamp >= ?", _sqlite_ts(filters.from_timestamp))
+        where("decision_timestamp <= ?", _sqlite_ts(filters.to_timestamp))
+        where("json_extract(full_record, '$.outcome') = ?", filters.outcome)
+        where("json_extract(full_record, '$.exception_applied') = ?", filters.exception_applied)
+        where("json_extract(full_record, '$.override_applied') = ?", filters.override_applied)
+        where("sequence > (SELECT sequence FROM decisions WHERE decision_id = ?)", filters.cursor)
+        condition = " AND ".join(clauses) or "1"
         params.append(filters.limit)
 
         try:
-            import aiosqlite
-
-            async with aiosqlite.connect(self._db_path) as db, db.execute(sql, params) as cursor:
-                rows = await cursor.fetchall()
-            records = []
-            for (full_record,) in rows:
-                data = json.loads(full_record)
-                if filters.outcome and data.get("outcome") != filters.outcome:
-                    continue
-                if (
-                    filters.exception_applied is not None
-                    and data.get("exception_applied") != filters.exception_applied
-                ):
-                    continue
-                if (
-                    filters.override_applied is not None
-                    and data.get("override_applied") != filters.override_applied
-                ):
-                    continue
-                records.append(DecisionRecord(**data))
-            return records
+            async with self._connect() as db:
+                await db.execute(self._CREATE_TABLE)
+                return await self._fetch(db, f"{condition} ORDER BY sequence LIMIT ?", params)
         except Exception as exc:
             logger.error("SQLite query failed: %s", exc)
-            cfg = get_config()
-            if cfg.on_error == ErrorPolicy.raise_exception:
+            if get_config().on_error == ErrorPolicy.raise_exception:
                 raise
             return []
 
+    @staticmethod
+    async def _fetch(db: Any, condition: str, params: list[Any]) -> list[DecisionRecord]:
+        sql = f"SELECT full_record FROM decisions WHERE {condition}"
+        async with db.execute(sql, params) as cursor:
+            return [DecisionRecord.model_validate_json(row[0]) for row in await cursor.fetchall()]
+
     async def verify_chain(self, from_ts: datetime, to_ts: datetime) -> ChainVerifyResult:
-        from dai.hash_chain import verify_chain as _vc
+        """Verify every record from the first to the last one inside the time window."""
+        async with self._connect() as db:
+            await db.execute(self._CREATE_TABLE)
+            async with db.execute(
+                "SELECT MIN(sequence), MAX(sequence), COUNT(*) FROM decisions "
+                "WHERE decision_timestamp BETWEEN ? AND ?",
+                (_sqlite_ts(from_ts), _sqlite_ts(to_ts)),
+            ) as cursor:
+                first, last, matched = await cursor.fetchone()
+            if not matched:
+                return verify_records([])
+            # Include the record before the window: its hash anchors the first one.
+            records = await self._fetch(
+                db, "sequence BETWEEN ? AND ? ORDER BY sequence", [first - 1, last]
+            )
+        anchor = GENESIS_HASH
+        if records[0].sequence == first - 1:
+            anchor = records.pop(0).record_hash
+        result = verify_records(records, anchor_hash=anchor, first_sequence=first)
+        return result.model_copy(update={"matched_records": matched})
 
-        records = await self.query(
-            QueryFilter(from_timestamp=from_ts, to_timestamp=to_ts, limit=1000)
-        )
-        return _vc(records)
 
-    async def get_latest_hash(self) -> str:
-        await self._ensure_table()
-        try:
-            import aiosqlite
-
-            async with (
-                aiosqlite.connect(self._db_path) as db,
-                db.execute(
-                    "SELECT record_hash FROM decisions ORDER BY decision_timestamp DESC LIMIT 1"
-                ) as cursor,
-            ):
-                row = await cursor.fetchone()
-            return row[0] if row else GENESIS_HASH
-        except Exception:
-            return GENESIS_HASH
+def _sqlite_ts(value: datetime | None) -> str | None:
+    """Format a timestamp so that string comparison matches time order."""
+    if value is None:
+        return None
+    return value.astimezone(UTC).isoformat(timespec="microseconds")
 
 
 class NoopDAIClient(BaseDAIClient):
     """Discards all records silently. Used for testing."""
 
-    async def commit(self, record: DecisionRecord) -> CommitResult:
-        return CommitResult(
-            success=True, decision_id=record.decision_id, record_hash=record.record_hash
-        )
+    async def commit(self, create: DecisionRecordCreate) -> CommitResult:
+        return CommitResult(success=True, decision_id=create.decision_id)
 
     async def query(self, filters: QueryFilter) -> list[DecisionRecord]:
         return []
@@ -335,9 +340,6 @@ class NoopDAIClient(BaseDAIClient):
         return ChainVerifyResult(
             valid=True, total_records=0, verified_at=datetime.now(UTC), message="Noop client."
         )
-
-    async def get_latest_hash(self) -> str:
-        return GENESIS_HASH
 
 
 _client_cache: dict[BackendType, BaseDAIClient] = {}

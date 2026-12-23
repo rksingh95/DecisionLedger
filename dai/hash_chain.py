@@ -39,8 +39,8 @@ Example — constructing and verifying a two-record chain::
         context_completeness=ContextCompleteness.full,
     )
 
-    record1 = prepare_record_for_commit(create1, GENESIS_HASH)
-    record2 = prepare_record_for_commit(create1, record1.record_hash)
+    record1 = prepare_record_for_commit(create1, GENESIS_HASH, sequence=1)
+    record2 = prepare_record_for_commit(create1, record1.record_hash, sequence=2)
 
     result = verify_chain([record1, record2])
     assert result.valid
@@ -79,10 +79,9 @@ def canonical_json_for_hashing(record: DecisionRecord) -> str:
     1. ``record_hash`` is EXCLUDED — it is the output, not an input.
     2. Keys are sorted alphabetically (``sort_keys=True``) — insertion order
        of dict fields never affects the hash.
-    3. All datetime fields are serialised via Pydantic's ``mode='json'`` export,
-       which normalises them to ISO8601 strings. These are then post-processed
-       to guarantee a trailing ``Z`` (UTC marker) and microsecond precision,
-       preventing platform-specific strftime output from leaking in.
+    3. The models convert every datetime to UTC on input and serialise it with
+       microsecond precision and a trailing ``Z``. Caller-supplied strings are
+       hashed exactly as given.
     4. Floats use Python's standard IEEE 754 repr — no locale-sensitive
        decimal separators.
     5. Compact separators (no spaces) — no pretty-printing variance.
@@ -90,8 +89,7 @@ def canonical_json_for_hashing(record: DecisionRecord) -> str:
 
     Things that WOULD break determinism (and are prevented):
     - dict.items() without sorting → prevented by ``sort_keys=True``
-    - ``datetime.isoformat()`` without explicit UTC normalisation → prevented
-      by Pydantic json export normalisation
+    - Non-UTC datetimes → converted to UTC by the models
     - Locale-sensitive float formatting → Python json module ignores locale
     - record_hash included in input → prevented by exclusion in model_dump
 
@@ -107,20 +105,7 @@ def canonical_json_for_hashing(record: DecisionRecord) -> str:
     # guarantee deterministic key ordering across Python dict implementations.
     data = record.model_dump(exclude={"record_hash"}, mode="json")
 
-    # Post-process: normalise all datetime strings to end with 'Z' (UTC).
-    # Pydantic emits '+00:00' for timezone-aware UTC datetimes on some platforms.
-    # We canonicalise to 'Z' for hash stability across environments.
-    def _normalise_datetime(obj: object) -> object:
-        if isinstance(obj, str) and obj.endswith("+00:00"):
-            return obj[:-6] + "Z"
-        if isinstance(obj, dict):
-            return {k: _normalise_datetime(v) for k, v in obj.items()}
-        if isinstance(obj, list):
-            return [_normalise_datetime(item) for item in obj]
-        return obj
-
-    normalised = _normalise_datetime(data)
-    return json.dumps(normalised, sort_keys=True, separators=(",", ":"), default=str)
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), default=str)
 
 
 # ─── Hash Computation ─────────────────────────
@@ -188,90 +173,64 @@ def verify_record(record: DecisionRecord, previous_hash: str) -> bool:
 # ─── Full Chain Verification ──────────────────────────────────────────────────
 
 
-def verify_chain(records: list[DecisionRecord]) -> ChainVerifyResult:
+def verify_chain(
+    records: list[DecisionRecord],
+    *,
+    anchor_hash: str = GENESIS_HASH,
+    first_sequence: int = 1,
+) -> ChainVerifyResult:
     """
-    Verify the integrity of an entire sequence of decision records.
+    Verify an unbroken run of decision records.
 
-    Records are sorted by ``decision_timestamp`` before verification (the
-    input list is NOT mutated). Verification starts from GENESIS_HASH and
-    walks forward through the chain.
+    Records are ordered by ``sequence`` (the input list is NOT mutated). Each one
+    must directly follow the last: next sequence number, matching previous_hash,
+    and a record_hash that recomputes correctly.
 
-    P0.1-03: Returns full chain-break localisation on failure — the exact
-    decision_id, the expected previous_hash, and the actual previous_hash
-    stored in the broken record. This replaces the old pass/fail-only return.
-
-    Edge cases:
-    - Empty list: returns valid=True, total_records=0
-    - Single record: verified against GENESIS_HASH
-    - Out-of-order records: sorted internally before verification
+    To verify a run that starts mid-ledger, pass the preceding record's hash as
+    ``anchor_hash`` and the run's first sequence number. By default the run must
+    start at the beginning of the ledger. A filtered subset is not a run: verify
+    every record between its first and last match instead.
 
     Args:
-        records: List of DecisionRecord objects to verify. May be unsorted.
+        records: The records to verify, in any order.
+        anchor_hash: record_hash of the record just before the run.
+        first_sequence: Sequence number the run must start at.
 
     Returns:
-        ChainVerifyResult with valid=True if chain is intact, or valid=False
-        with first_broken_decision_id, expected_previous_hash, actual_previous_hash
-        set to the exact failure location.
+        ChainVerifyResult; on failure it locates the first broken record.
     """
     now = datetime.now(UTC)
+    previous_hash = anchor_hash
 
-    if not records:
-        return ChainVerifyResult(
-            valid=True,
-            total_records=0,
-            broken_at=None,
-            first_broken_decision_id=None,
-            expected_previous_hash=None,
-            actual_previous_hash=None,
-            verified_at=now,
-            message="Chain is valid. No records to verify.",
-        )
+    for expected_sequence, record in enumerate(
+        sorted(records, key=lambda r: r.sequence), start=first_sequence
+    ):
+        problem: str | None = None
+        if record.sequence != expected_sequence:
+            problem = f"expected sequence {expected_sequence}, found {record.sequence}"
+        elif record.previous_hash != previous_hash:
+            problem = "previous_hash does not match the preceding record"
+        elif not verify_record(record, previous_hash):
+            problem = "record content does not match its hash"
 
-    sorted_records = sorted(records, key=lambda r: r.decision_timestamp)
-    previous_hash = GENESIS_HASH
-
-    for record in sorted_records:
-        try:
-            expected_hash = compute_record_hash(previous_hash, record)
-        except HashChainError as exc:
+        if problem:
             return ChainVerifyResult(
                 valid=False,
-                total_records=len(sorted_records),
+                total_records=len(records),
                 broken_at=record.decision_id,
                 first_broken_decision_id=record.decision_id,
                 expected_previous_hash=previous_hash,
                 actual_previous_hash=record.previous_hash,
                 verified_at=now,
-                message=f"Hash computation failed at record {record.decision_id}: {exc.message}",
+                message=f"Chain integrity violation at record {record.decision_id}: {problem}.",
             )
-
-        if expected_hash != record.record_hash:
-            return ChainVerifyResult(
-                valid=False,
-                total_records=len(sorted_records),
-                broken_at=record.decision_id,
-                first_broken_decision_id=record.decision_id,
-                expected_previous_hash=previous_hash,
-                actual_previous_hash=record.previous_hash,
-                verified_at=now,
-                message=(
-                    f"Chain integrity violation at record {record.decision_id}. "
-                    f"Expected hash {expected_hash[:16]}…, "
-                    f"found {record.record_hash[:16]}…"
-                ),
-            )
-
         previous_hash = record.record_hash
 
     return ChainVerifyResult(
         valid=True,
-        total_records=len(sorted_records),
-        broken_at=None,
-        first_broken_decision_id=None,
-        expected_previous_hash=None,
-        actual_previous_hash=None,
+        total_records=len(records),
         verified_at=now,
-        message=f"Chain is valid. {len(sorted_records)} record(s) verified.",
+        message=f"Chain is valid. {len(records)} record(s) verified.",
     )
 
 
@@ -282,18 +241,17 @@ def prepare_record_for_commit(
     create_request: DecisionRecordCreate,
     previous_hash: str,
     *,
-    decision_id: str | None = None,
+    sequence: int,
     now_override: datetime | None = None,
 ) -> DecisionRecord:
     """
     Create a fully populated, immutable DecisionRecord from a create request.
 
-    This function is the bridge between the builder/client layer and the
-    hash chain engine. It assigns all SDK-managed fields and computes the
-    cryptographic hash.
+    Called by whichever ledger stores the record (DAI server or local SQLite),
+    while it holds the write lock that fixes ``previous_hash`` and ``sequence``.
 
     Steps:
-        1. Generate a UUIDv7 decision_id (or use provided one)
+        1. Use the request's decision_id (or generate a UUIDv7)
         2. Set ledger_version = LEDGER_VERSION
         3. Set schema_version = SCHEMA_VERSION (P0.1-03)
         4. Set decision_timestamp = now(UTC) if not provided by caller
@@ -306,7 +264,7 @@ def prepare_record_for_commit(
     Args:
         create_request: The caller-provided fields for this decision.
         previous_hash: Hash of the preceding record (or GENESIS_HASH).
-        decision_id: Optional UUIDv7 string; generated if not provided.
+        sequence: Position in the ledger: 1 for the first record, then +1 each time.
         now_override: Optional datetime to use for timestamps (useful in tests).
 
     Returns:
@@ -316,13 +274,14 @@ def prepare_record_for_commit(
         HashChainError: If previous_hash is invalid.
     """
     now = now_override or datetime.now(UTC)
-    uid = decision_id or str(uuid6.uuid7())
+    uid = create_request.decision_id or str(uuid6.uuid7())
     decision_timestamp = create_request.decision_timestamp or now
 
     # Build a provisional record with placeholder hash so we can compute the real one.
     # We use GENESIS_HASH as a placeholder for record_hash (excluded from hash input).
     provisional = DecisionRecord(
         decision_id=uid,
+        sequence=sequence,
         record_hash=GENESIS_HASH,  # placeholder — excluded from canonical JSON
         previous_hash=previous_hash,
         ledger_version=LEDGER_VERSION,

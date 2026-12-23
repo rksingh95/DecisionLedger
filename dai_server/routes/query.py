@@ -2,28 +2,26 @@
 DAI Server — GET /decisions and related query routes
 """
 
-import json
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from dai.models import GENESIS_HASH, DecisionRecord
-from dai_server.db.models import DecisionORM
+from dai.models import DecisionRecord
+from dai_server.auth import RequireRead
+from dai_server.db.models import HEAD_ID, DecisionORM, LedgerHeadORM
 from dai_server.db.session import get_db
+from dai_server.ledger import load_record
 
-router = APIRouter()
+router = APIRouter(dependencies=[RequireRead])
 
 
 @router.get("/decisions/latest-hash", tags=["Query"])
 async def get_latest_hash(db: AsyncSession = Depends(get_db)) -> dict:
     """Return the record_hash of the most recent decision record."""
-    result = await db.execute(
-        select(DecisionORM.record_hash).order_by(DecisionORM.decision_timestamp.desc()).limit(1)
-    )
-    row = result.scalar_one_or_none()
-    return {"hash": row if row else GENESIS_HASH}
+    head = await db.get_one(LedgerHeadORM, HEAD_ID)
+    return {"hash": head.record_hash, "sequence": head.sequence}
 
 
 @router.get("/decisions/{decision_id}", response_model=DecisionRecord, tags=["Query"])
@@ -35,7 +33,7 @@ async def get_decision(
     orm = await db.get(DecisionORM, decision_id)
     if orm is None:
         raise HTTPException(status_code=404, detail=f"Decision {decision_id!r} not found")
-    return DecisionRecord(**json.loads(orm.full_record_json))
+    return load_record(orm)
 
 
 @router.get("/decisions", tags=["Query"])
@@ -53,7 +51,7 @@ async def query_decisions(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """
-    Query decision records with optional filters and cursor pagination.
+    Query decision records in ledger order, with optional filters and cursor pagination.
 
     Returns: {"records": [...], "cursor": str | None, "total": int}
     """
@@ -76,15 +74,16 @@ async def query_decisions(
     if override_applied is not None:
         stmt = stmt.where(DecisionORM.override_applied == override_applied)
     if cursor:
-        stmt = stmt.where(DecisionORM.decision_id > cursor)
+        after = select(DecisionORM.sequence).where(DecisionORM.decision_id == cursor)
+        stmt = stmt.where(DecisionORM.sequence > after.scalar_subquery())
 
-    stmt = stmt.order_by(DecisionORM.decision_timestamp, DecisionORM.decision_id)
+    stmt = stmt.order_by(DecisionORM.sequence)
     stmt = stmt.limit(limit)
 
     result = await db.execute(stmt)
     rows = result.scalars().all()
 
-    records = [DecisionRecord(**json.loads(r.full_record_json)) for r in rows]
+    records = [load_record(r) for r in rows]
     next_cursor = records[-1].decision_id if len(records) == limit else None
 
     return {

@@ -25,12 +25,23 @@ class Article19Export:
     outcomes_summary: dict[str, int]
     exception_count: int
     override_count: int
-    chain_integrity_valid: bool
+    chain_integrity_valid: bool | None  # None: verification was not requested
     chain_integrity_broken_at: str | None
+    chain_records_verified: int
     policy_versions_used: list[str]
     generated_at: datetime
     ledger_version: str
     records: list[DecisionRecord]
+
+    @property
+    def chain_status(self) -> str:
+        if self.chain_integrity_valid is None:
+            return "NOT VERIFIED (not requested)"
+        if self.chain_integrity_valid:
+            return "VERIFIED"
+        if self.chain_integrity_broken_at:
+            return f"BROKEN at decision {self.chain_integrity_broken_at}"
+        return "BROKEN: records are missing from the ledger"
 
     def to_json(self) -> str:
         """Machine-readable JSON export."""
@@ -45,6 +56,7 @@ class Article19Export:
             "override_count": self.override_count,
             "chain_integrity_valid": self.chain_integrity_valid,
             "chain_integrity_broken_at": self.chain_integrity_broken_at,
+            "chain_records_verified": self.chain_records_verified,
             "policy_versions_used": self.policy_versions_used,
             "generated_at": self.generated_at.isoformat(),
             "ledger_version": self.ledger_version,
@@ -54,11 +66,6 @@ class Article19Export:
 
     def to_text_report(self) -> str:
         """Human-readable plain text compliance report."""
-        chain_status = (
-            "VERIFIED"
-            if self.chain_integrity_valid
-            else f"BROKEN at decision {self.chain_integrity_broken_at}"
-        )
         lines: list[str] = [
             "═══════════════════════════════════════════════════════",
             "DECISION AUTHORITY INFRASTRUCTURE",
@@ -111,8 +118,8 @@ class Article19Export:
             "",
             "CHAIN INTEGRITY",
             "─────────────────────────────────────────",
-            f"Status: {chain_status}",
-            f"Total records verified: {self.total_decisions}",
+            f"Status: {self.chain_status}",
+            f"Total records verified: {self.chain_records_verified}",
             "",
             "INDIVIDUAL RECORDS",
             "─────────────────────────────────────────",
@@ -131,7 +138,7 @@ def generate_article19_export(
     records: list[DecisionRecord],
     from_ts: datetime,
     to_ts: datetime,
-    chain_result: ChainVerifyResult,
+    chain_result: ChainVerifyResult | None,
 ) -> Article19Export:
     """
     Generate an Article 19 compliance export from a list of decision records.
@@ -140,7 +147,7 @@ def generate_article19_export(
         records: Decision records in the reporting period.
         from_ts: Start of the reporting period.
         to_ts: End of the reporting period.
-        chain_result: Pre-computed chain verification result.
+        chain_result: Chain verification result, or None if it was not requested.
 
     Returns:
         Article19Export with aggregated statistics and full record list.
@@ -173,8 +180,9 @@ def generate_article19_export(
         outcomes_summary=outcomes_summary,
         exception_count=exception_count,
         override_count=override_count,
-        chain_integrity_valid=chain_result.valid,
-        chain_integrity_broken_at=chain_result.broken_at,
+        chain_integrity_valid=chain_result.valid if chain_result else None,
+        chain_integrity_broken_at=chain_result.broken_at if chain_result else None,
+        chain_records_verified=chain_result.total_records if chain_result else 0,
         policy_versions_used=sorted(policy_versions),
         generated_at=datetime.now(UTC),
         ledger_version=LEDGER_VERSION,

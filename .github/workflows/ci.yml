@@ -54,11 +54,54 @@ jobs:
       - name: Run tests with coverage (≥90% required)
         run: python -m pytest tests/unit/ --cov=dai --cov-report=term-missing --cov-fail-under=90
 
+  # ── Integration Tests ─────────────────────────────────────────────────────
+  integration:
+    name: Integration (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - database: sqlite
+            url: ""
+          - database: postgres
+            url: postgresql+asyncpg://dai:dai@localhost:5432/dai_test
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: dai
+          POSTGRES_PASSWORD: dai
+          POSTGRES_DB: dai_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U dai -d dai_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,server]"
+
+      - name: Run integration tests
+        env:
+          DAI_TEST_DATABASE_URL: ${{ matrix.url }}
+        run: python -m pytest tests/integration/
+
   # ── Build Package ─────────────────────────────────────────────────────────
   build:
     name: Build Package
     runs-on: ubuntu-latest
-    needs: [lint, test]
+    needs: [lint, test, integration]
     steps:
       - uses: actions/checkout@v4
 

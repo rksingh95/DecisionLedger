@@ -2,9 +2,14 @@
 
 from pydantic import BaseModel
 
+from dai.models import DecisionRecord
+
 
 class CommitResponse(BaseModel):
-    success: bool
-    decision_id: str | None = None
-    record_hash: str | None = None
-    error: str | None = None
+    """Receipt for a recorded decision, including the record exactly as stored."""
+
+    success: bool = True
+    decision_id: str
+    sequence: int
+    record_hash: str
+    record: DecisionRecord

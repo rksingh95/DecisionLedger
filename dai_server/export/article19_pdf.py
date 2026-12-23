@@ -183,7 +183,11 @@ def generate_article19_pdf(export: Article19Export) -> bytes:
     # COVER
     # ══════════════════════════════════════════════════════════════════════════
     chain_ok = export.chain_integrity_valid
-    chain_label = "✓  CHAIN INTEGRITY VERIFIED" if chain_ok else "✗  CHAIN INTEGRITY BROKEN"
+    chain_label = {
+        True: "✓  CHAIN INTEGRITY VERIFIED",
+        False: "✗  CHAIN INTEGRITY BROKEN",
+        None: "CHAIN INTEGRITY NOT VERIFIED",
+    }[chain_ok]
     chain_style = S["badge_pass"] if chain_ok else S["badge_fail"]
 
     story += [
@@ -373,8 +377,8 @@ def generate_article19_pdf(export: Article19Export) -> bytes:
     # ══════════════════════════════════════════════════════════════════════════
     story += heading("6. Chain Integrity Verification")
     integrity_rows = [
-        ["Verification Status", "PASSED ✓" if chain_ok else "FAILED ✗"],
-        ["Total Records Verified", str(export.total_decisions)],
+        ["Verification Status", export.chain_status],
+        ["Total Records Verified", str(export.chain_records_verified)],
         ["Broken At (if any)", export.chain_integrity_broken_at or "N/A"],
         ["Verification Method", "SHA-256 hash chain (each record includes previous record hash)"],
     ]

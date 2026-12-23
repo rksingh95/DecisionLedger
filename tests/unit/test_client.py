@@ -16,6 +16,7 @@ from dai.models import DecisionRecord, QueryFilter
 def mock_record():
     return DecisionRecord(
         decision_id="123e4567-e89b-12d3-a456-426614174000",
+        sequence=1,
         record_hash="0" * 64,
         previous_hash="0" * 64,
         ledger_version="0.1.0",
@@ -46,9 +47,9 @@ def mock_record():
 
 
 @pytest.mark.asyncio
-async def test_noop_client(mock_record):
+async def test_noop_client(sample_decision_create):
     client = NoopDAIClient()
-    res = await client.commit(mock_record)
+    res = await client.commit(sample_decision_create)
     assert res.success
 
     recs = await client.query(QueryFilter())
@@ -57,16 +58,13 @@ async def test_noop_client(mock_record):
     chain = await client.verify_chain(datetime.now(UTC), datetime.now(UTC))
     assert chain.valid
 
-    h = await client.get_latest_hash()
-    assert h == "0" * 64
-
 
 # ── HTTPDAIClient — happy paths ────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
 @patch("dai.client.httpx.AsyncClient")
-async def test_http_client_commit(mock_async_client, mock_record):
+async def test_http_client_commit(mock_async_client, sample_decision_create):
     mock_instance = AsyncMock()
     mock_response = MagicMock()
     mock_response.json.return_value = {"decision_id": "123", "record_hash": "abc"}
@@ -76,18 +74,24 @@ async def test_http_client_commit(mock_async_client, mock_record):
     client = HTTPDAIClient()
     client._config = DAIConfig(backend=BackendType.http, endpoint="http://test", api_key="secret")
 
-    res = await client.commit(mock_record)
+    res = await client.commit(sample_decision_create)
     assert res.success
     assert res.decision_id == "123"
 
 
 @pytest.mark.asyncio
 @patch("dai.client.httpx.AsyncClient")
-async def test_http_client_commit_with_opentelemetry(mock_async_client, mock_record):
+async def test_http_client_commit_with_opentelemetry(
+    mock_async_client, mock_record, sample_decision_create
+):
     """Cover the emit_opentelemetry_spans branch in HTTPDAIClient.commit."""
     mock_instance = AsyncMock()
     mock_response = MagicMock()
-    mock_response.json.return_value = {"decision_id": "abc", "record_hash": "xyz"}
+    mock_response.json.return_value = {
+        "decision_id": "abc",
+        "record_hash": "xyz",
+        "record": mock_record.model_dump(mode="json"),
+    }
     mock_instance.request.return_value = mock_response
     mock_async_client.return_value.__aenter__.return_value = mock_instance
 
@@ -101,7 +105,7 @@ async def test_http_client_commit_with_opentelemetry(mock_async_client, mock_rec
 
     # emit_decision_span raises — should be silently swallowed
     with patch("dai.integrations.opentelemetry.emit_decision_span", side_effect=ImportError):
-        res = await client.commit(mock_record)
+        res = await client.commit(sample_decision_create)
     assert res.success
 
 
@@ -174,28 +178,12 @@ async def test_http_client_verify(mock_async_client):
     assert res.total_records == 5
 
 
-@pytest.mark.asyncio
-@patch("dai.client.httpx.AsyncClient")
-async def test_http_client_get_latest_hash(mock_async_client):
-    mock_instance = AsyncMock()
-    mock_response = MagicMock()
-    mock_response.json.return_value = {"hash": "abc123hash"}
-    mock_instance.request.return_value = mock_response
-    mock_async_client.return_value.__aenter__.return_value = mock_instance
-
-    client = HTTPDAIClient()
-    client._config = DAIConfig(backend=BackendType.http, endpoint="http://test", api_key="secret")
-
-    h = await client.get_latest_hash()
-    assert h == "abc123hash"
-
-
 # ── HTTPDAIClient — error handling ────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
 @patch("dai.client.httpx.AsyncClient")
-async def test_http_client_commit_error_handling(mock_async_client, mock_record):
+async def test_http_client_commit_error_handling(mock_async_client, sample_decision_create):
     import httpx
 
     mock_instance = AsyncMock()
@@ -211,7 +199,7 @@ async def test_http_client_commit_error_handling(mock_async_client, mock_record)
         on_error=ErrorPolicy.log_and_continue,
         max_retries=1,
     )
-    res = await client.commit(mock_record)
+    res = await client.commit(sample_decision_create)
     assert not res.success
 
     # raise_exception
@@ -219,7 +207,7 @@ async def test_http_client_commit_error_handling(mock_async_client, mock_record)
     from dai.exceptions import ClientError
 
     with pytest.raises(ClientError):
-        await client.commit(mock_record)
+        await client.commit(sample_decision_create)
 
 
 @pytest.mark.asyncio
@@ -274,76 +262,25 @@ async def test_http_client_verify_error_handling(mock_async_client):
 
 
 @pytest.mark.asyncio
-@patch("dai.client.httpx.AsyncClient")
-async def test_http_client_get_latest_hash_error(mock_async_client):
-    """get_latest_hash should return GENESIS_HASH on error (log_and_continue)."""
-    import httpx
-
-    from dai.models import GENESIS_HASH
-
-    mock_instance = AsyncMock()
-    mock_instance.request.side_effect = httpx.ConnectError("unreachable")
-    mock_async_client.return_value.__aenter__.return_value = mock_instance
-
-    client = HTTPDAIClient()
-    client._config = DAIConfig(
-        backend=BackendType.http,
-        endpoint="http://test",
-        api_key="secret",
-        on_error=ErrorPolicy.log_and_continue,
-        max_retries=1,
-    )
-    h = await client.get_latest_hash()
-    assert h == GENESIS_HASH
-
-
-@pytest.mark.asyncio
-@patch("dai.client.httpx.AsyncClient")
-async def test_http_client_get_latest_hash_error_raises(mock_async_client):
-    """get_latest_hash should re-raise on raise_exception policy."""
-    import httpx
-
-    from dai.exceptions import ClientError
-
-    mock_instance = AsyncMock()
-    mock_instance.request.side_effect = httpx.ConnectError("unreachable")
-    mock_async_client.return_value.__aenter__.return_value = mock_instance
-
-    client = HTTPDAIClient()
-    client._config = DAIConfig(
-        backend=BackendType.http,
-        endpoint="http://test",
-        api_key="secret",
-        on_error=ErrorPolicy.raise_exception,
-        max_retries=1,
-    )
-    with pytest.raises(ClientError):
-        await client.get_latest_hash()
-
-
-# ── SQLiteDAIClient ────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_sqlite_client_commit_and_query(mock_record, tmp_path):
+async def test_sqlite_client_commit_and_query(sample_decision_create, tmp_path):
     db = str(tmp_path / "test.db")
     client = SQLiteDAIClient(db)
 
-    res = await client.commit(mock_record)
+    res = await client.commit(sample_decision_create)
     assert res.success
-    assert res.decision_id == mock_record.decision_id
+    assert res.record_hash
 
     recs = await client.query(QueryFilter())
     assert len(recs) == 1
-    assert recs[0].decision_id == mock_record.decision_id
+    assert recs[0].decision_id == res.decision_id
 
 
 @pytest.mark.asyncio
-async def test_sqlite_client_query_all_filters(mock_record, tmp_path):
+async def test_sqlite_client_query_all_filters(sample_decision_create, tmp_path):
     """Exercise every SQLiteDAIClient filter branch (outcome, exception, override, cursor, timestamps)."""
     db = str(tmp_path / "test.db")
     client = SQLiteDAIClient(db)
-    await client.commit(mock_record)
+    await client.commit(sample_decision_create)
 
     now = datetime.now(UTC)
     past = datetime(2000, 1, 1, tzinfo=UTC)
@@ -351,8 +288,8 @@ async def test_sqlite_client_query_all_filters(mock_record, tmp_path):
     # All optional clauses populated
     recs = await client.query(
         QueryFilter(
-            agent_id="test-agent",
-            decision_type="test",
+            agent_id="claims-agent-01",
+            decision_type="claims_triage",
             from_timestamp=past,
             to_timestamp=now,
             outcome="approved",
@@ -380,38 +317,20 @@ async def test_sqlite_client_query_all_filters(mock_record, tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_sqlite_client_get_latest_hash_empty(tmp_path):
-    from dai.models import GENESIS_HASH
-
+async def test_sqlite_client_verify_chain(sample_decision_create, tmp_path):
     db = str(tmp_path / "test.db")
     client = SQLiteDAIClient(db)
-    h = await client.get_latest_hash()
-    assert h == GENESIS_HASH
-
-
-@pytest.mark.asyncio
-async def test_sqlite_client_get_latest_hash_with_record(mock_record, tmp_path):
-    db = str(tmp_path / "test.db")
-    client = SQLiteDAIClient(db)
-    await client.commit(mock_record)
-    h = await client.get_latest_hash()
-    assert h == mock_record.record_hash
-
-
-@pytest.mark.asyncio
-async def test_sqlite_client_verify_chain(mock_record, tmp_path):
-    db = str(tmp_path / "test.db")
-    client = SQLiteDAIClient(db)
-    await client.commit(mock_record)
+    await client.commit(sample_decision_create)
     result = await client.verify_chain(
         datetime(2000, 1, 1, tzinfo=UTC),
         datetime(2100, 1, 1, tzinfo=UTC),
     )
-    assert isinstance(result.valid, bool)
+    assert result.valid
+    assert result.total_records == 1
 
 
 @pytest.mark.asyncio
-async def test_sqlite_client_commit_error_handling(mock_record, tmp_path):
+async def test_sqlite_client_commit_error_handling(sample_decision_create, tmp_path):
     """SQLite error on commit should be absorbed under log_and_continue."""
     from dai.config import configure, reset_config
 
@@ -421,8 +340,7 @@ async def test_sqlite_client_commit_error_handling(mock_record, tmp_path):
     client = SQLiteDAIClient(db)
 
     with patch("aiosqlite.connect", side_effect=Exception("disk full")):
-        client._initialised = True  # skip _ensure_table
-        res = await client.commit(mock_record)
+        res = await client.commit(sample_decision_create)
     assert not res.success
     reset_config()
 
@@ -436,12 +354,32 @@ async def test_sqlite_client_query_error_handling(tmp_path):
 
     db = str(tmp_path / "test.db")
     client = SQLiteDAIClient(db)
-    client._initialised = True
 
     with patch("aiosqlite.connect", side_effect=Exception("disk error")):
         res = await client.query(QueryFilter())
     assert res == []
     reset_config()
+
+
+@pytest.mark.asyncio
+@patch("dai.client.httpx.AsyncClient")
+async def test_http_client_does_not_retry_rejections(mock_async_client, sample_decision_create):
+    """A 4xx is final; the server's reason reaches the caller."""
+    import httpx
+
+    mock_instance = AsyncMock()
+    mock_instance.request.return_value = httpx.Response(
+        409, text="already recorded", request=httpx.Request("POST", "http://test/ingest")
+    )
+    mock_async_client.return_value.__aenter__.return_value = mock_instance
+
+    client = HTTPDAIClient()
+    client._config = DAIConfig(endpoint="http://test", max_retries=3)
+    res = await client.commit(sample_decision_create)
+
+    assert not res.success
+    assert "already recorded" in res.error
+    assert mock_instance.request.call_count == 1
 
 
 # ── get_client / cache ─────────────────────────────────────────────────────────

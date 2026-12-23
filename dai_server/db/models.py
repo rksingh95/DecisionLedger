@@ -3,15 +3,17 @@ DAI Server — SQLAlchemy ORM Models
 ====================================
 
 Defines the ``decisions`` table used by the DAI server's PostgreSQL backend.
-The table is append-only by design: PostgreSQL RLS rules prevent UPDATE and DELETE.
+The table is append-only: on PostgreSQL a trigger rejects UPDATE, DELETE and TRUNCATE.
 """
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
     Float,
     Index,
+    Integer,
     String,
     Text,
     func,
@@ -41,6 +43,7 @@ class DecisionORM(Base):
     )
 
     decision_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
     record_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     previous_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     ledger_version: Mapped[str] = mapped_column(String(20), nullable=False)
@@ -72,6 +75,25 @@ class DecisionORM(Base):
             f"outcome={self.outcome!r} "
             f"agent_id={self.agent_id!r}>"
         )
+
+
+HEAD_ID = 1
+
+
+class LedgerHeadORM(Base):
+    """
+    The single row recording how long the ledger is and how it ends.
+
+    Appends lock it to take turns. Verification compares it with the stored
+    records, which reveals any removed from the end of the chain.
+    """
+
+    __tablename__ = "ledger_head"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_ledger_head_single_row"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    record_hash: Mapped[str] = mapped_column(String(64), nullable=False)
 
 
 class ApiKeyORM(Base):

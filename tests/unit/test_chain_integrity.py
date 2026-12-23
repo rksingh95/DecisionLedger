@@ -67,7 +67,7 @@ class TestCanonicalHashDeterminism:
 
     def test_canonical_json_keys_are_sorted(self):
         """JSON keys must be alphabetically sorted regardless of field declaration order."""
-        record = prepare_record_for_commit(_make_create(), GENESIS_HASH)
+        record = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
         canon = canonical_json_for_hashing(record)
         parsed = json.loads(canon)
         keys = list(parsed.keys())
@@ -75,14 +75,14 @@ class TestCanonicalHashDeterminism:
 
     def test_canonical_json_excludes_record_hash(self):
         """record_hash must NOT appear in canonical JSON (it's the output, not input)."""
-        record = prepare_record_for_commit(_make_create(), GENESIS_HASH)
+        record = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
         canon = canonical_json_for_hashing(record)
         parsed = json.loads(canon)
         assert "record_hash" not in parsed
 
     def test_canonical_json_normalises_utc_timezone(self):
         """Datetime fields must have 'Z' suffix, not '+00:00', for cross-platform stability."""
-        record = prepare_record_for_commit(_make_create(), GENESIS_HASH)
+        record = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
         canon = canonical_json_for_hashing(record)
         # Must not contain '+00:00' — all UTC markers should be 'Z'
         assert "+00:00" not in canon, "Canonical JSON must normalise timezone to 'Z'"
@@ -91,13 +91,13 @@ class TestCanonicalHashDeterminism:
 
     def test_same_input_produces_identical_hashes_1000_times(self):
         """Hash computation is deterministic: same record → same hash every time."""
-        record = prepare_record_for_commit(_make_create(), GENESIS_HASH)
+        record = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
         hashes = {compute_record_hash(GENESIS_HASH, record) for _ in range(1000)}
         assert len(hashes) == 1, "Hash must be identical across 1000 invocations"
 
     def test_canonical_json_compact_no_spaces(self):
         """Canonical JSON must use compact separators (no extra spaces)."""
-        record = prepare_record_for_commit(_make_create(), GENESIS_HASH)
+        record = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
         canon = canonical_json_for_hashing(record)
         # Should not have ': ' or ', ' — compact separators (',', ':')
         assert ": " not in canon
@@ -105,13 +105,13 @@ class TestCanonicalHashDeterminism:
 
     def test_different_records_produce_different_hashes(self):
         """Two records with any content difference must have different hashes."""
-        r1 = prepare_record_for_commit(_make_create(outcome="approved"), GENESIS_HASH)
-        r2 = prepare_record_for_commit(_make_create(outcome="denied"), GENESIS_HASH)
+        r1 = prepare_record_for_commit(_make_create(outcome="approved"), GENESIS_HASH, sequence=1)
+        r2 = prepare_record_for_commit(_make_create(outcome="denied"), GENESIS_HASH, sequence=1)
         assert r1.record_hash != r2.record_hash
 
     def test_schema_version_in_canonical_json(self):
         """schema_version must be present in canonical JSON for replay context."""
-        record = prepare_record_for_commit(_make_create(), GENESIS_HASH)
+        record = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
         canon = canonical_json_for_hashing(record)
         parsed = json.loads(canon)
         assert "schema_version" in parsed
@@ -129,8 +129,10 @@ class TestChainBreakLocalisation:
 
     def test_valid_chain_returns_no_localisation_fields(self):
         """A valid chain must return None for all break-localisation fields."""
-        r1 = prepare_record_for_commit(_make_create(), GENESIS_HASH)
-        r2 = prepare_record_for_commit(_make_create(subject_ref="claim:002"), r1.record_hash)
+        r1 = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
+        r2 = prepare_record_for_commit(
+            _make_create(subject_ref="claim:002"), r1.record_hash, sequence=2
+        )
         result = verify_chain([r1, r2])
 
         assert result.valid is True
@@ -140,9 +142,13 @@ class TestChainBreakLocalisation:
 
     def test_tampered_record_returns_first_broken_decision_id(self):
         """Tampered record must be identified by decision_id in the result."""
-        r1 = prepare_record_for_commit(_make_create(), GENESIS_HASH)
-        r2 = prepare_record_for_commit(_make_create(subject_ref="claim:002"), r1.record_hash)
-        r3 = prepare_record_for_commit(_make_create(subject_ref="claim:003"), r2.record_hash)
+        r1 = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
+        r2 = prepare_record_for_commit(
+            _make_create(subject_ref="claim:002"), r1.record_hash, sequence=2
+        )
+        r3 = prepare_record_for_commit(
+            _make_create(subject_ref="claim:003"), r2.record_hash, sequence=3
+        )
 
         # Tamper r2 (change outcome without recomputing hash)
         tampered_r2 = r2.model_copy(update={"outcome": "denied"})
@@ -155,8 +161,10 @@ class TestChainBreakLocalisation:
 
     def test_expected_and_actual_previous_hash_populated_on_break(self):
         """On chain break, expected_previous_hash and actual_previous_hash must be set."""
-        r1 = prepare_record_for_commit(_make_create(), GENESIS_HASH)
-        r2 = prepare_record_for_commit(_make_create(subject_ref="claim:002"), r1.record_hash)
+        r1 = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
+        r2 = prepare_record_for_commit(
+            _make_create(subject_ref="claim:002"), r1.record_hash, sequence=2
+        )
 
         # Tamper r2
         tampered = r2.model_copy(update={"outcome": "denied"})
@@ -172,7 +180,7 @@ class TestChainBreakLocalisation:
 
     def test_first_record_break_points_to_genesis(self):
         """If the first record is tampered, expected_previous_hash should be GENESIS_HASH."""
-        r1 = prepare_record_for_commit(_make_create(), GENESIS_HASH)
+        r1 = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
         tampered = r1.model_copy(update={"outcome": "denied"})
 
         result = verify_chain([tampered])
@@ -182,9 +190,13 @@ class TestChainBreakLocalisation:
 
     def test_chain_break_only_reports_first_broken_not_all(self):
         """Only the FIRST broken record is returned, not all subsequent broken records."""
-        r1 = prepare_record_for_commit(_make_create(), GENESIS_HASH)
-        r2 = prepare_record_for_commit(_make_create(subject_ref="claim:002"), r1.record_hash)
-        r3 = prepare_record_for_commit(_make_create(subject_ref="claim:003"), r2.record_hash)
+        r1 = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
+        r2 = prepare_record_for_commit(
+            _make_create(subject_ref="claim:002"), r1.record_hash, sequence=2
+        )
+        r3 = prepare_record_for_commit(
+            _make_create(subject_ref="claim:003"), r2.record_hash, sequence=3
+        )
 
         # Tamper both r1 and r2
         tampered_r1 = r1.model_copy(update={"outcome": "denied"})
@@ -216,18 +228,18 @@ class TestSchemaVersion:
 
     def test_record_has_schema_version(self):
         """All records prepared by SDK must carry schema_version."""
-        record = prepare_record_for_commit(_make_create(), GENESIS_HASH)
+        record = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
         assert record.schema_version == SCHEMA_VERSION
 
     def test_schema_version_default_value(self):
-        """schema_version default is '0.1.1' (P0.1 bump)."""
-        assert SCHEMA_VERSION == "0.1.1"
+        """schema_version is '0.2.0' (P0.2 added sequence)."""
+        assert SCHEMA_VERSION == "0.2.0"
 
     def test_schema_version_included_in_hash_input(self):
         """schema_version change must produce different hash (it's in canonical JSON)."""
-        record = prepare_record_for_commit(_make_create(), GENESIS_HASH)
+        record = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
         # Simulate a record with different schema_version
-        record_v2 = record.model_copy(update={"schema_version": "0.2.0"})
+        record_v2 = record.model_copy(update={"schema_version": "9.9.9"})
         # Recompute hash — should differ
         hash_v1 = compute_record_hash(GENESIS_HASH, record)
         hash_v2 = compute_record_hash(GENESIS_HASH, record_v2)
@@ -252,7 +264,7 @@ class TestTamperDetection:
     )
     def test_field_tampering_detected(self, field: str, tampered_value: object):
         """Any field modification must invalidate the record's hash."""
-        record = prepare_record_for_commit(_make_create(), GENESIS_HASH)
+        record = prepare_record_for_commit(_make_create(), GENESIS_HASH, sequence=1)
         tampered = record.model_copy(update={field: tampered_value})
         result = verify_chain([tampered])
         assert result.valid is False, f"Tampering {field!r} must be detected"
